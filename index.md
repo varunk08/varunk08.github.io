@@ -10,3 +10,4 @@ layout: default
 4. [realtimerendering.com](https://www.realtimerendering.com/)
 5. [The Ryg Blog](https://fgiesen.wordpress.com/)
 6. [aras-p.info/blog](https://aras-p.info/blog/)
+7. [kesen.realtimerendering.com](https://kesen.realtimerendering.com)
