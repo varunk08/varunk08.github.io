@@ -37,8 +37,8 @@ const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPrefere
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setSize(window.innerWidth, window.innerHeight, false);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
-renderer.toneMapping = THREE.AgXToneMapping;
-renderer.toneMappingExposure = 1.05;
+renderer.toneMapping = THREE.NeutralToneMapping;   // keeps the terracotta and laterite colours saturated
+renderer.toneMappingExposure = 1.0;
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.localClippingEnabled = true;
@@ -56,16 +56,19 @@ controls.minDistance = 2.5;
 controls.maxDistance = 90;
 controls.update();
 
-const hemi = new THREE.HemisphereLight(0xdfe9f5, 0x6e6a52, 0.55);
+// Indirect light (hemisphere + sky IBL) is attenuated by the baked AO / sky-visibility map,
+// so interiors and eaves darken naturally while the sun supplies direct light and shadows.
+const hemi = new THREE.HemisphereLight(0xe3ebf5, 0xa59a86, 0.6);
 scene.add(hemi);
-const sun = new THREE.DirectionalLight(0xfff1dd, 3.2);
+const sun = new THREE.DirectionalLight(0xfff1dd, 3.0);
 sun.castShadow = true;
-sun.shadow.mapSize.set(2048, 2048);
-sun.shadow.camera.left = -24; sun.shadow.camera.right = 24;
-sun.shadow.camera.top = 24; sun.shadow.camera.bottom = -24;
+const SHADOW_RES = Math.min(renderer.capabilities.maxTextureSize, matchMedia('(pointer: coarse)').matches ? 2048 : 4096);
+sun.shadow.mapSize.set(SHADOW_RES, SHADOW_RES);
+sun.shadow.camera.left = -18; sun.shadow.camera.right = 18;
+sun.shadow.camera.top = 18; sun.shadow.camera.bottom = -18;
 sun.shadow.camera.near = 1; sun.shadow.camera.far = 140;
-sun.shadow.bias = -0.0004;
-sun.shadow.normalBias = 0.02;
+sun.shadow.bias = -0.00025;
+sun.shadow.normalBias = 0.025;
 scene.add(sun, sun.target);
 
 // clipping plane used by the floor cutaways
@@ -77,11 +80,17 @@ texLoader.load('./sky.jpg', (tex) => {
   tex.mapping = THREE.EquirectangularReflectionMapping;
   tex.colorSpace = THREE.SRGBColorSpace;
   scene.background = tex;
+});
+// Image-based lighting comes from a separate small panorama with a neutral ground,
+// so ceilings and soffits get a warm bounce instead of the green of the backdrop fields.
+texLoader.load('./sky_env.jpg', (tex) => {
+  tex.mapping = THREE.EquirectangularReflectionMapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
   const pmrem = new THREE.PMREMGenerator(renderer);
   scene.environment = pmrem.fromEquirectangular(tex).texture;
-  scene.environmentIntensity = 0.55;
-  pmrem.dispose();
+  pmrem.dispose(); tex.dispose();
 });
+scene.environmentIntensity = 0.55;
 
 // ---------------------------------------------------------------- model
 const layers = {};               // layer name -> [meshes]
@@ -118,6 +127,9 @@ loader.load('./house.glb', (gltf) => {
       if (mat === 'frond' || mat === 'tree') m.side = THREE.DoubleSide;
       if (!NO_CLIP.has(mat)) { m.clippingPlanes = [clipPlane]; m.clipShadows = true; m.side = THREE.DoubleSide; }
       if (mat === 'brass') { m.metalness = 1; m.roughness = 0.3; }
+      if (m.aoMap) { m.aoMapIntensity = 0.85; m.aoMap.anisotropy = 1; }
+      if (mat === 'floor') m.envMapIntensity = 1.3;   // polished tiles pick up more sky reflection
+      if (mat === 'tile') m.envMapIntensity = 0.8;
     }
     if (mat === 'glass') o.castShadow = false;
     o.geometry.computeBoundsTree();
@@ -146,11 +158,11 @@ function updateSun() {
   sun.target.position.set(0, 0, 0);
   const fade = THREE.MathUtils.clamp(alt / (8 * Math.PI / 180), 0, 1);
   const warm = 1 - THREE.MathUtils.clamp(alt / (35 * Math.PI / 180), 0, 1);
-  sun.intensity = 3.2 * fade;
+  sun.intensity = 3.0 * fade;
   sun.color.setRGB(1, 0.95 - 0.27 * warm, 0.87 - 0.45 * warm);
   const day = THREE.MathUtils.clamp((alt + 0.1) / 0.5, 0, 1);
-  hemi.intensity = 0.18 + 0.45 * day;
-  scene.environmentIntensity = 0.2 + 0.4 * day;
+  hemi.intensity = 0.15 + 0.5 * day;
+  scene.environmentIntensity = 0.25 + 0.5 * day;
   const hh = Math.floor(hour), mm = Math.round((hour - hh) * 60) % 60;
   const h12 = ((hh + 11) % 12) + 1;
   document.getElementById('hourLabel').textContent = `${h12}:${String(mm).padStart(2, '0')} ${hh >= 12 ? 'PM' : 'AM'}`;
@@ -349,11 +361,21 @@ function walkStep(dt) {
     if (player.feet.y < -5) teleport(ROOMS[0]);
   }
   camera.position.set(player.feet.x, player.feet.y + EYE, player.feet.z);
+  targetExposure = isIndoors(player.feet) ? 1.55 : 1.0;
   camera.rotation.set(player.pitch, player.yaw, 0, 'YXZ');
   const y = player.feet.y;
   const lvl = y > TERRACE - 0.4 ? 'Roof terrace' : y > FF - 0.4 ? 'First floor' : y > GF - 0.3 ? 'Ground floor' : 'Outside';
   const badge = document.getElementById('floorbadge');
   if (badge.textContent !== lvl) badge.textContent = lvl;
+}
+
+// simple eye adaptation: open up the exposure indoors, like a camera would
+let targetExposure = 1.0;
+const X0 = (15.5 - 30) * FT, X1 = (43.1 - 30) * FT, ZBACK = -(36 - 15) * FT, ZFRONT = -(0 - 15) * FT, ZVER = -(6 - 15) * FT;
+function isIndoors(p) {
+  if (p.y < GF - 0.25 || p.y > TERRACE - 0.4) return false;
+  if (p.z < ZBACK || p.z > ZFRONT || Math.abs(p.x) > 30 * FT) return false;
+  return p.z < ZVER || p.x < X0 || p.x > X1;   // the veranda strip in front of the living room is outdoors
 }
 
 // ---------------------------------------------------------------- loop
@@ -382,5 +404,7 @@ renderer.setAnimationLoop(() => {
     }
     controls.update();
   }
+  if (mode !== 'walk') targetExposure = 1.0;
+  renderer.toneMappingExposure += (targetExposure - renderer.toneMappingExposure) * Math.min(1, frame * 2.5);
   renderer.render(scene, camera);
 });
