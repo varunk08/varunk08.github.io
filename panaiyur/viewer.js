@@ -33,7 +33,7 @@ const ROOMS = [
 
 // ---------------------------------------------------------------- renderer / scene
 const canvas = document.getElementById('view');
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, stencil: true, powerPreference: 'high-performance' });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setSize(window.innerWidth, window.innerHeight, false);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -74,6 +74,44 @@ scene.add(sun, sun.target);
 // clipping plane used by the floor cutaways
 const clipPlane = new THREE.Plane(new THREE.Vector3(0, -1, 0), 1000);
 
+// ---------------------------------------------------------------- section caps
+// Cutaway views clip the house with a horizontal plane. Instead of rendering the inside of the cut
+// solids (which z-fights where walls sit on slabs), count front/back faces in the stencil buffer and
+// fill every cut solid with a flat 'poche' cap at the plane, like an architectural section drawing.
+const stencilBack = new THREE.MeshBasicMaterial({
+  side: THREE.BackSide, depthWrite: false, depthTest: false, colorWrite: false,
+  stencilWrite: true, stencilFunc: THREE.AlwaysStencilFunc,
+  stencilFail: THREE.IncrementWrapStencilOp, stencilZFail: THREE.IncrementWrapStencilOp, stencilZPass: THREE.IncrementWrapStencilOp,
+  clippingPlanes: [clipPlane],
+});
+const stencilFront = stencilBack.clone();
+stencilFront.side = THREE.FrontSide;
+stencilFront.stencilFail = stencilFront.stencilZFail = stencilFront.stencilZPass = THREE.DecrementWrapStencilOp;
+stencilFront.clippingPlanes = [clipPlane];
+const sectionMeshes = [];
+function addSectionStencil(o) {
+  for (const m of [stencilBack, stencilFront]) {
+    const s = new THREE.Mesh(o.geometry, m);
+    s.renderOrder = 1; s.castShadow = s.receiveShadow = false;
+    s.raycast = () => {};
+    s.visible = false;
+    o.add(s); sectionMeshes.push(s);
+  }
+}
+const capMat = new THREE.MeshBasicMaterial({
+  color: 0x3d3632, stencilWrite: true, stencilRef: 0, stencilFunc: THREE.NotEqualStencilFunc,
+  stencilFail: THREE.ReplaceStencilOp, stencilZFail: THREE.ReplaceStencilOp, stencilZPass: THREE.ReplaceStencilOp,
+});
+const cap = new THREE.Mesh(new THREE.PlaneGeometry(40, 40), capMat);
+cap.rotation.x = -Math.PI / 2;
+cap.renderOrder = 2; cap.visible = false; cap.raycast = () => {};
+scene.add(cap);
+function setSection(on, height) {
+  cap.visible = on;
+  cap.position.y = height - 0.002;
+  for (const s of sectionMeshes) s.visible = on;
+}
+
 // ---------------------------------------------------------------- sky
 const texLoader = new THREE.TextureLoader();
 texLoader.load('./sky.jpg', (tex) => {
@@ -107,8 +145,9 @@ loader.load('./house.glb', (gltf) => {
   const root = gltf.scene;
   const maxAniso = renderer.capabilities.getMaxAnisotropy();
   const seen = new Set();
-  root.traverse((o) => {
-    if (!o.isMesh) return;
+  const meshes = [];
+  root.traverse((o) => { if (o.isMesh) meshes.push(o); });
+  for (const o of meshes) {
     const nm = (o.name || o.parent?.name || '').split('.')[0];
     const [layer, mat] = nm.includes('__') ? nm.split('__') : ['gf', nm];
     o.userData.layer = layer;
@@ -125,7 +164,7 @@ loader.load('./house.glb', (gltf) => {
         m.transparent = true; m.opacity = 0.26; m.depthWrite = false; m.envMapIntensity = 1.4;
       }
       if (mat === 'frond' || mat === 'tree') m.side = THREE.DoubleSide;
-      if (!NO_CLIP.has(mat)) { m.clippingPlanes = [clipPlane]; m.clipShadows = true; m.side = THREE.DoubleSide; }
+      if (!NO_CLIP.has(mat)) { m.clippingPlanes = [clipPlane]; m.clipShadows = true; }
       if (mat === 'brass') { m.metalness = 1; m.roughness = 0.3; }
       if (m.aoMap) { m.aoMapIntensity = 0.85; m.aoMap.anisotropy = 1; }
       if (mat === 'floor') m.envMapIntensity = 1.3;   // polished tiles pick up more sky reflection
@@ -134,7 +173,8 @@ loader.load('./house.glb', (gltf) => {
     if (mat === 'glass') o.castShadow = false;
     o.geometry.computeBoundsTree();
     if (!NO_COLLIDE.has(mat)) collidables.push(o);
-  });
+    if (!NO_CLIP.has(mat) && mat !== 'glass' && layer !== 'site') addSectionStencil(o);
+  }
   scene.add(root);
   root.updateMatrixWorld(true);
   document.getElementById('loading').style.opacity = 0;
@@ -214,16 +254,20 @@ function applyMode(m, instant = false) {
     controls.enabled = false;
     setLayerVisibility([]);
     clipPlane.constant = 1000;
+    setSection(false, 0);
+    camera.near = 0.05;
     camera.fov = camera.aspect < 1 ? 82 : 70; camera.updateProjectionMatrix();
     if (prev !== 'walk') teleport(ROOMS[0]);
     return;
   }
   if (document.pointerLockElement) document.exitPointerLock();
   controls.enabled = true;
+  camera.near = 0.3;   // orbit views never get closer than 2.5 m; a larger near plane keeps depth precision
   camera.fov = 50; camera.updateProjectionMatrix();
   const v = VIEWS[m];
   setLayerVisibility(v.hide);
   clipPlane.constant = v.clip;
+  setSection(m !== 'exterior', v.clip);
   const pos = fitPos(v);
   if (prev === 'walk' || instant) {
     camera.position.copy(pos); controls.target.set(...v.target); controls.update();
